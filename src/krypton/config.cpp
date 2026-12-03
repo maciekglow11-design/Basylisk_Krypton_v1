@@ -159,8 +159,9 @@ bool set_option(const std::string& name, const std::string& value, std::string& 
         for (int i = 0; i < o.count; ++i)
             if (iequals(value, o.labels[i]))
                 v = i;
-        if (v < 0 && parse_int(value, v) && (v < 0 || v >= o.count))
-            v = -1;
+        int n = -1;
+        if (v < 0 && parse_int(value, n) && n >= 0 && n < o.count)
+            v = n;
         if (v < 0) {
             error = std::string(o.name) + " must be one of";
             for (int i = 0; i < o.count; ++i)
