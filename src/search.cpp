@@ -830,7 +830,9 @@ void Search::certify_and_select(Position& pos, int depth, Stack* rootStack) {
         cand.move = rm.move;
         cand.score = rm.score;
         cand.verify = value;
-        cand.swing = std::abs(rm.score - rm.previousScore);
+        // After a soft stop the score was restored from previousScore, so the
+        // swing of the last two completed iterations is used instead.
+        cand.swing = rm.score == rm.previousScore ? rm.swing : std::abs(rm.score - rm.previousScore);
     }
 
     if (count == 0)
@@ -926,8 +928,10 @@ void Search::run_iterative(Position& pos, int maxDepth) {
             stack[i].pvLen = 0;
         entropyBudget = (2 + depth / 3) * extensionPct / 100;
 
-        for (RootMove& rm : rootMoves)
+        for (RootMove& rm : rootMoves) {
+            rm.swing = std::abs(rm.score - rm.previousScore);
             rm.previousScore = rm.score;
+        }
         std::stable_sort(rootMoves.begin(), rootMoves.end(),
             [](const RootMove& a, const RootMove& b) { return a.previousScore > b.previousScore; });
 

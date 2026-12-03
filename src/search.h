@@ -77,6 +77,7 @@ public:
         Move move = MOVE_NONE;
         int score = -32000;
         int previousScore = -32000;
+        int swing = 0;           // |score change| between the last two completed iterations
         int bound = -32000;      // certyfikowane dolne ograniczenie (OCDS)
         int entropy = 0;
         bool certified = false;
