@@ -12,7 +12,7 @@
 #include <string>
 #include <thread>
 
-// Zadeklarowane w search.cpp: limit liczby bierek dla probe Syzygy.
+// Declared in search.cpp: Syzygy probe piece limit.
 extern int TBCardinality;
 
 namespace {
@@ -102,6 +102,11 @@ void UCI::loop() {
             print_line("option name OCDSMinDepth type spin default 8 min 1 max 64");
             print_line("option name OCDSVerify type spin default 50 min 10 max 100");
             print_line("option name OCDSMaxMoves type spin default 6 min 1 max 12");
+            // Krypton aliases preserve the original option names for existing GUIs/scripts.
+            print_line("option name KryptonSafetyDelta type spin default 0 min 0 max 200");
+            print_line("option name KryptonEntropyMode type spin default 1 min 0 max 2");
+            print_line("option name KryptonStyle type spin default 40 min 0 max 100");
+            print_line("option name KryptonWaypoints type spin default 40 min 0 max 100");
             print_line("info string NNUE " + NNUE::status());
             print_line("info string Book " + Book::status());
             print_line("info string Hybrid style " + std::to_string(Strategy.styleStrength)
@@ -164,22 +169,25 @@ void UCI::loop() {
                 else
                     print_line("info string Syzygy unavailable: no tablebases found");
             } else if (name == "SyzygyProbeLimit") {
-
                 int limit = 0;
                 if (parse_int(value, limit) && limit >= 0 && limit <= 7)
                     TBCardinality = limit;
-            } else if (name == "Style" || name == "Waypoints" || name == "Entropy") {
+            } else if (name == "Style" || name == "Waypoints" || name == "Entropy"
+                       || name == "KryptonStyle" || name == "KryptonWaypoints") {
                 int percent = 0;
                 if (parse_int(value, percent) && percent >= 0 && percent <= 100) {
-                    if (name == "Style") Strategy.styleStrength = percent;
-                    else if (name == "Waypoints") Strategy.waypointStrength = percent;
-                    else Strategy.entropyStrength = percent;
+                    if (name == "Style" || name == "KryptonStyle")
+                        Strategy.styleStrength = percent;
+                    else if (name == "Waypoints" || name == "KryptonWaypoints")
+                        Strategy.waypointStrength = percent;
+                    else
+                        Strategy.entropyStrength = percent;
                 }
             } else if (name == "StyleMode") {
                 int mode = 0;
                 if (parse_int(value, mode) && mode >= 0 && mode <= 4)
                     Strategy.styleMode = mode;
-            } else if (name == "OCDSDelta") {
+            } else if (name == "OCDSDelta" || name == "KryptonSafetyDelta") {
                 int delta = 0;
                 if (parse_int(value, delta) && delta >= 0 && delta <= 200)
                     Strategy.ocdsDelta = delta;
@@ -195,9 +203,14 @@ void UCI::loop() {
                 int count = 0;
                 if (parse_int(value, count) && count >= 1 && count <= 12)
                     Strategy.ocdsMaxMoves = count;
+            } else if (name == "KryptonEntropyMode") {
+                // 0=off, 1=balanced (existing 0..100 default), 2=strong.
+                int mode = 0;
+                if (parse_int(value, mode) && mode >= 0 && mode <= 2)
+                    Strategy.entropyStrength = mode == 0 ? 0 : (mode == 1 ? 50 : 100);
             }
         } else if (command == "evalcheck") {
-            // Tymczasowy test: ocena inkrementalna vs liczba od zera.
+            // Compare incremental NNUE evaluation with a freshly parsed position.
             Position seq = position;
             unsigned seed = 12345;
             int bad = 0;
@@ -265,7 +278,6 @@ void UCI::loop() {
                         print_line("info string Invalid go limit");
                     }
                 }
-
             }
 
             worker = std::thread([&search, &position, limits, threads]() {
@@ -277,7 +289,6 @@ void UCI::loop() {
             search.ponderhit();
         } else if (command == "stop") {
             stop_and_join(search, worker);
-
         } else if (command == "quit") {
             stop_and_join(search, worker);
             break;
