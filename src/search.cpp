@@ -4,6 +4,7 @@
 #include "eval.h"
 #include "movegen.h"
 #include "nnue.h"
+#include "krypton/ocds.h"
 
 #include <algorithm>
 #include <cmath>
@@ -147,6 +148,9 @@ void Search::clear() {
     if (history)
         history->clear();
     style.reset();
+    profiler.reset();
+    router.reset();
+    plan = Krypton::Plan{};
     strategy.clear();
     evalCtx = EvalContext{};
     rootMoves.clear();
@@ -315,6 +319,8 @@ void Search::score_moves(const Position& pos, ScoredMove* list, int count, Move 
         // ale poniżej killerów i statystyki historii (skala ~12x mniejsza).
         if (strategy.active)
             ordering += waypoint_move_bonus(pos, move, strategy) * 12;
+        if (plan.active)
+            ordering += Krypton::plan_move_bonus(plan, pos, move) * 12;
         list[i].score = 100'000'000 + ordering;
     }
 }
@@ -380,7 +386,7 @@ int Search::negamax(Position& pos, int depth, int alpha, int beta, int ply, bool
     ss->pvLen = 0;
 
     if (ply >= MAX_PLY_SEARCH)
-        return Eval::evaluate(pos, &evalCtx);
+        return evaluate_at(pos, ply);
     if (!rootNode && pos.is_draw())
         return 0;
 
@@ -424,7 +430,7 @@ int Search::negamax(Position& pos, int depth, int alpha, int beta, int ply, bool
     else if (ttHit && tte.eval != VALUE_NONE)
         staticEval = tte.eval;
     else
-        staticEval = Eval::evaluate(pos, &evalCtx);
+        staticEval = evaluate_at(pos, ply);
     ss->staticEval = staticEval;
 
     // Warstwa 4: węzły o wysokiej entropii decyzyjnej (dużo dobrych odpowiedzi,
@@ -652,7 +658,7 @@ int Search::qsearch(Position& pos, int alpha, int beta, int ply, Stack* ss) {
     ss->pvLen = 0;
 
     if (ply >= MAX_PLY_SEARCH)
-        return Eval::evaluate(pos, &evalCtx);
+        return evaluate_at(pos, ply);
     if (pos.is_draw())
         return 0;
 
@@ -675,7 +681,7 @@ int Search::qsearch(Position& pos, int alpha, int beta, int ply, Stack* ss) {
     Move bestMove = MOVE_NONE;
     ss->staticEval = VALUE_NONE;
     if (!inCheck) {
-        bestScore = Eval::evaluate(pos, &evalCtx);
+        bestScore = evaluate_at(pos, ply);
         ss->staticEval = bestScore;
         if (bestScore >= beta)
             return bestScore;
@@ -795,13 +801,12 @@ void Search::certify_and_select(Position& pos, int depth, Stack* rootStack) {
     verifyDepth = std::max(2, std::min(verifyDepth, depth - 1));
 
     Stack* child = rootStack + 1;
-    int candidates = 0;
-    int certifiedCount = 0;
+    Krypton::OCDS::Candidate candidates[12];
+    std::size_t count = 0;
+    const std::size_t limit = std::size_t(std::clamp(Strategy.ocdsMaxMoves, 1, 12));
 
     for (RootMove& rm : rootMoves) {
-        if (rm.score < threshold)
-            break;
-        if (candidates >= Strategy.ocdsMaxMoves)
+        if (rm.score < threshold || count >= limit)
             break;
         if (shared->stop.load(std::memory_order_relaxed))
             return;   // brak czasu: zostaje zwykły najlepszy ruch
@@ -814,36 +819,36 @@ void Search::certify_and_select(Position& pos, int depth, Stack* rootStack) {
         // głębiej, bo tam właśnie kryje się niestabilność oceny.
         const int extra = rm.entropy > 175 ? std::max(1, verifyDepth / 4) : 0;
         const int vd = std::min(depth - 1, verifyDepth + extra);
-        // Pełne okno, nie null-window: płytki wynik jest odporniejszy na szum
-        // 1-centypionowego okna i daje porównywalne "pesymistyczne" oceny.
+        // Pełne okno, nie null-window: płytki wynik jest odporniejszy na szum.
         const int value = -negamax(pos, vd, -VALUE_INFINITE, VALUE_INFINITE, 1, false, child);
         pos.unmake_move(rm.move);
 
         if (shared->stop.load(std::memory_order_relaxed))
             return;
 
-        rm.bound = value;
-        rm.certified = value >= threshold;
-        if (rm.certified)
-            ++certifiedCount;
-        ++candidates;
+        Krypton::OCDS::Candidate& cand = candidates[count++];
+        cand.move = rm.move;
+        cand.score = rm.score;
+        cand.verify = value;
+        // After a soft stop the score was restored from previousScore, so the
+        // swing of the last two completed iterations is used instead.
+        cand.swing = rm.score == rm.previousScore ? rm.swing : std::abs(rm.score - rm.previousScore);
     }
 
-    if (candidates == 0)
+    if (count == 0)
         return;
-
-    int bestBound = -VALUE_INFINITE;
-    for (int i = 0; i < candidates; ++i)
-        bestBound = std::max(bestBound, rootMoves[i].bound);
 
     // Nigdy nie wybieramy ruchu, którego dolne ograniczenie spada o więcej niż
     // delta poniżej najlepszego certyfikowanego ograniczenia.
-    for (int i = 0; i < candidates; ++i) {
-        if (rootMoves[i].bound >= bestBound - Strategy.ocdsDelta) {
-            ocdsChoice = rootMoves[i].move;
-            ocdsDepth = depth;
-            break;
-        }
+    const Krypton::OCDS::Decision decision = Krypton::OCDS::select(
+        candidates, count, Strategy.ocdsDelta, Krypton::Cfg.safetyVolatility);
+    for (std::size_t i = 0; i < count; ++i) {
+        rootMoves[i].bound = candidates[i].bound;
+        rootMoves[i].certified = candidates[i].certified;
+    }
+    if (decision.index >= 0) {
+        ocdsChoice = candidates[decision.index].move;
+        ocdsDepth = depth;
     }
 
     if (!silent && ocdsChoice) {
@@ -851,9 +856,9 @@ void Search::certify_and_select(Position& pos, int depth, Stack* rootStack) {
         std::cout << "info string ocds depth " << depth
                   << " verify " << verifyDepth
                   << " threshold " << threshold
-                  << " candidates " << candidates
-                  << " certified " << certifiedCount
-                  << " best-bound " << bestBound
+                  << " candidates " << count
+                  << " certified " << decision.certified
+                  << " best-bound " << decision.bestBound
                   << " choice " << move_to_uci(ocdsChoice) << std::endl;
     }
 }
@@ -868,7 +873,7 @@ void Search::run_iterative(Position& pos, int maxDepth) {
     rootStack->currentMove = MOVE_NONE;
     rootStack->movedPiece = NO_PIECE;
     rootStack->inCheck = pos.in_check();
-    rootStack->staticEval = rootStack->inCheck ? VALUE_NONE : Eval::evaluate(pos, &evalCtx);
+    rootStack->staticEval = rootStack->inCheck ? VALUE_NONE : evaluate_at(pos, 0);
 
     // Lista ruchów korzenia powstaje raz na wyszukiwanie. Wstępna kolejność to
     // statyczna ocena dziecka plus premia za kierunek strategiczny (warstwa 3).
@@ -881,7 +886,7 @@ void Search::run_iterative(Position& pos, int maxDepth) {
             rm.move = legal[i];
             pos.make_move(legal[i]);
             rm.entropy = measure_entropy(pos).value;
-            rm.previousScore = -Eval::evaluate(pos, &evalCtx);
+            rm.previousScore = -evaluate_at(pos, 1);
             pos.unmake_move(legal[i]);
             rm.previousScore += waypoint_move_bonus(pos, legal[i], strategy) * 6;
             rm.score = rm.previousScore;
@@ -921,10 +926,12 @@ void Search::run_iterative(Position& pos, int maxDepth) {
         seldepth = 0;
         for (int i = 0; i < MAX_PLY + 4; ++i)
             stack[i].pvLen = 0;
-        entropyBudget = 2 + depth / 3;
+        entropyBudget = (2 + depth / 3) * extensionPct / 100;
 
-        for (RootMove& rm : rootMoves)
+        for (RootMove& rm : rootMoves) {
+            rm.swing = std::abs(rm.score - rm.previousScore);
             rm.previousScore = rm.score;
+        }
         std::stable_sort(rootMoves.begin(), rootMoves.end(),
             [](const RootMove& a, const RootMove& b) { return a.previousScore > b.previousScore; });
 
@@ -1027,6 +1034,10 @@ void Search::run_iterative(Position& pos, int maxDepth) {
         bestMoveChanges = bestMoveChanges * 0.7
             + (completed > 0 && rootMove != previousRootMove ? 1.0 : 0.0);
         publish(rootMove, depth);
+        if (!silent && rootStack->pvLen > 1) {
+            predictedMove = rootStack->pv[0];
+            predictedReply = rootStack->pv[1];
+        }
         previousRootMove = rootMove;
         completed = depth;
         stableDepth = depth;
@@ -1116,13 +1127,31 @@ void Search::go(const Position& position, const SearchLimits& limits, int thread
     stableDepth = 0;
     ocdsChoice = MOVE_NONE;
     ocdsDepth = 0;
+    kryptonChoice = MOVE_NONE;
+    predictedMove = predictedReply = MOVE_NONE;
     style.observe(root, haveLastScore ? lastScore : NO_SCORE, Eval::evaluate(root));
     style.update();
+    // Krypton 3: profiler bends the style weights for this move.
+    profiler.observe_root(root, lastScore, haveLastScore);
+    if (Krypton::Cfg.profiler)
+        profiler.modulate(style.weights, Krypton::Cfg.profilerStrength, Krypton::Cfg.opponentHint);
     generate_waypoints(root, strategy);
     evalCtx.strategy = &strategy;
     evalCtx.style = &style.weights;
     evalCtx.styleScale = std::clamp(Strategy.styleStrength, 0, 100);
     evalCtx.waypointScale = std::clamp(Strategy.waypointStrength, 0, 100);
+    // Krypton 5: waypoint planner (potential-based shaping inside evaluate()).
+    Krypton::build_plan(root, plan, Krypton::Cfg.planStrength, Krypton::Cfg.planHorizon);
+    evalCtx.plan = plan.active ? &plan : nullptr;
+    evalCtx.ply = 0;
+    // Krypton 4: entropy router.
+    route = Krypton::RouteDecision{};
+    extensionPct = 100;
+    if (Krypton::Cfg.entropyMode != Krypton::ENTROPY_OFF) {
+        route = router.analyse(root, &evalCtx, Krypton::Cfg);
+        extensionPct = route.extensionPct;
+    }
+    int nominalMs = 0;
     const auto waitForPonder = [&] {
         if (!shared->pondering.load(std::memory_order_relaxed))
             return;
@@ -1179,13 +1208,6 @@ void Search::go(const Position& position, const SearchLimits& limits, int thread
         shared->hardLimitMs.store(limits.movetime, std::memory_order_relaxed);
     } else if (!limits.infinite && limits.depth <= 0) {
         int allocation = time_for_move(limits, root.side_to_move());
-        if (allocation > 0 && Strategy.entropyStrength > 0) {
-            // Warstwa 4: pozycje o wysokiej entropii dostają więcej czasu,
-            // proste i wymuszone mniej (85%..130% nominalnej alokacji).
-            const int entropy = measure_entropy(root).value;
-            const int shift = (entropy - 140) * Strategy.entropyStrength / 100;
-            allocation = allocation * std::clamp(100 + shift / 2, 85, 130) / 100;
-        }
         if (allocation > 0) {
             const int remaining = root.side_to_move() == WHITE ? limits.wtime : limits.btime;
             const int increment = root.side_to_move() == WHITE ? limits.winc : limits.binc;
@@ -1193,14 +1215,42 @@ void Search::go(const Position& position, const SearchLimits& limits, int thread
             // partii przed czasem przy przeciążonym CPU.
             const int reserve = std::min(remaining / 10, 150 + increment);
             const int hardBudget = std::max(1, remaining - reserve);
+            nominalMs = allocation;
+            if (Krypton::Cfg.entropyMode != Krypton::ENTROPY_OFF) {
+                // Krypton 4: instant / normal / deep routing with a time bank.
+                allocation = router.allocate(route, Krypton::Cfg, allocation,
+                                             std::max(allocation, hardBudget / 3),
+                                             Strategy.entropyStrength);
+            } else if (Strategy.entropyStrength > 0) {
+                // Warstwa 4: pozycje o wysokiej entropii dostają więcej czasu,
+                // proste i wymuszone mniej (85%..130% nominalnej alokacji).
+                const int entropy = measure_entropy(root).value;
+                const int shift = (entropy - 140) * Strategy.entropyStrength / 100;
+                allocation = allocation * std::clamp(100 + shift / 2, 85, 130) / 100;
+            }
             shared->useTimeLimit.store(true, std::memory_order_relaxed);
             shared->softLimitMs.store(allocation, std::memory_order_relaxed);
             shared->hardLimitMs.store(int(std::min<int64_t>(hardBudget,
                 int64_t(allocation) + std::max(5, allocation / 2))),
                 std::memory_order_relaxed);
         }
-
     }
+
+    if (!silent && Krypton::Cfg.entropyMode != Krypton::ENTROPY_OFF) {
+        std::lock_guard<std::mutex> lock(UCIOutputMutex);
+        std::cout << "info string krypton route " << Krypton::route_name(route.route)
+                  << " complexity " << route.complexity
+                  << " gap " << route.priorGap
+                  << " spread " << route.replySpread
+                  << " legal " << route.legal
+                  << " entropy " << route.entropy.value
+                  << " bank " << router.bank()
+                  << " withdraw " << (nominalMs > 0 ? router.last_withdrawal() : 0)
+                  << " nominal " << nominalMs
+                  << " soft " << shared->softLimitMs.load(std::memory_order_relaxed)
+                  << std::endl;
+    }
+
 
     threads = std::clamp(threads, 1, 32);
     std::vector<std::thread> helpers;
@@ -1218,13 +1268,20 @@ void Search::go(const Position& position, const SearchLimits& limits, int thread
         worker->evalCtx = evalCtx;
         worker->evalCtx.strategy = &worker->strategy;
         worker->evalCtx.style = &worker->style.weights;
+        worker->plan = plan;
+        worker->evalCtx.plan = plan.active ? &worker->plan : nullptr;
+        worker->extensionPct = extensionPct;
         auto copy = std::make_shared<Position>(root);
         helpers.emplace_back([worker, copy, maxDepth]() {
             worker->run_iterative(*copy, maxDepth);
         });
     }
 
-    run_iterative(root, maxDepth);
+    const bool hybrid = Krypton::Cfg.searchMode == Krypton::SEARCH_HYBRID;
+    if (hybrid)
+        run_hybrid(root, limits);
+    else
+        run_iterative(root, maxDepth);
 
     if (shared->pondering.load(std::memory_order_relaxed)) {
         std::unique_lock<std::mutex> lock(shared->ponderMutex);
@@ -1247,6 +1304,24 @@ void Search::go(const Position& position, const SearchLimits& limits, int thread
     // głęboka jak opublikowany wynik; przy wielu wątkach helper zwykle wygrywa.
     if (ocdsChoice && ocdsDepth >= publishedDepth)
         best = ocdsChoice;
+    // Hybrid mode: the PN-MCTS (+ OCDS) decision of the main thread is final;
+    // helper threads only deepen the shared TT that the leaf searches reuse.
+    if (hybrid && kryptonChoice)
+        best = kryptonChoice;
+
+    if (nominalMs > 0 && Krypton::Cfg.entropyMode != Krypton::ENTROPY_OFF)
+        router.settle(nominalMs, elapsed_ms());
+
+    if (best && best == predictedMove && predictedReply) {
+        Position next = root;
+        next.make_move(best);
+        Move replies[MAX_MOVES];
+        const int n = MoveGen::generate_legal(next, replies);
+        if (std::find(replies, replies + n, predictedReply) != replies + n) {
+            next.make_move(predictedReply);
+            profiler.expect(next.key());
+        }
+    }
 }
 
 // Diagnostyka: pokazuje, jak warstwy widzą bieżącą pozycję. Komenda czysto
@@ -1291,4 +1366,262 @@ void Search::describe_strategy(const Position& pos) {
               << " mindepth " << Strategy.ocdsMinDepth
               << " | hybrid eval style " << styleCp
               << " waypoints " << waypointCp << std::endl;
+    {
+        using namespace Krypton;
+        Position probePos = pos;
+        Profiler probeProfiler = profiler;
+        probeProfiler.observe_root(probePos, lastScore, haveLastScore);
+        const BoardProfile& bp = probeProfiler.board();
+        const int hint = Cfg.opponentHint;
+        std::cout << "info string krypton profiler " << (Cfg.profiler ? "on" : "off")
+                  << " opponent " << (hint == HINT_COMPUTER ? "computer" : hint == HINT_HUMAN ? "human" : "unknown")
+                  << " engine-like " << (probeProfiler.engine_like(hint) ? 1 : 0)
+                  << " determinism " << probeProfiler.determinism()
+                  << " trend " << probeProfiler.trend()
+                  << " closed " << bp.closedChains
+                  << " open-files " << bp.openFiles
+                  << " king-danger " << bp.kingDanger[WHITE] << '/' << bp.kingDanger[BLACK] << std::endl;
+
+        Plan probePlan;
+        build_plan(probePos, probePlan, Cfg.planStrength > 0 ? Cfg.planStrength : 100, Cfg.planHorizon);
+        std::cout << "info string krypton plan strength " << Cfg.planStrength
+                  << " horizon " << probePlan.horizon
+                  << " phi " << probePlan.rootPotential << " goals";
+        for (int i = 0; i < probePlan.count; ++i)
+            std::cout << ' ' << goal_name(probePlan.goals[i].kind) << ':' << probePlan.goals[i].weight;
+        std::cout << std::endl;
+
+        const RouteDecision rd = router.analyse(probePos, nullptr, Cfg);
+        std::cout << "info string krypton route " << route_name(rd.route)
+                  << " complexity " << rd.complexity
+                  << " gap " << rd.priorGap
+                  << " spread " << rd.replySpread
+                  << " bank " << router.bank()
+                  << " | " << summary() << std::endl;
+    }
+}
+
+// ===========================================================================
+// Krypton 2: PN-MCTS upper tree + alpha-beta / quiescence leaves.
+// ===========================================================================
+namespace {
+
+std::string krypton_score(int score) {
+    if (std::abs(score) > VALUE_MATE - MAX_PLY) {
+        const int plies = VALUE_MATE - std::abs(score);
+        return "mate " + std::to_string((plies + 1) / 2 * (score > 0 ? 1 : -1));
+    }
+    return "cp " + std::to_string(score);
+}
+
+void reset_frame(Search::Stack* ss) {
+    ss->pvLen = 0;
+    ss->killers[0] = ss->killers[1] = MOVE_NONE;
+    ss->currentMove = MOVE_NONE;
+    ss->movedPiece = NO_PIECE;
+    ss->staticEval = VALUE_NONE;
+    ss->inCheck = false;
+}
+
+} // namespace
+
+int Search::evaluate_at(const Position& pos, int ply) {
+    evalCtx.ply = ply;
+    return Eval::evaluate(pos, &evalCtx);
+}
+
+class Search::HybridOracle final : public Krypton::LeafOracle {
+public:
+    HybridOracle(Search& search, Stack* base) : s(search), base(base) {}
+
+    int leaf_search(Position& pos, int depth, int ply) override {
+        ply = std::clamp(ply, 1, MAX_PLY_SEARCH - 1);
+        Stack* ss = base + ply;
+        // The tree path is not part of the alpha-beta stack: neutralise the
+        // frames the leaf search looks back at (continuation history, improving).
+        for (Stack* p = ss - 2; p <= ss; ++p)
+            reset_frame(p);
+        if (depth <= 0)
+            return s.qsearch(pos, -VALUE_INFINITE, VALUE_INFINITE, ply, ss);
+        return s.negamax(pos, depth, -VALUE_INFINITE, VALUE_INFINITE, ply, false, ss);
+    }
+
+    int leaf_static(Position& pos) override { return s.evaluate_at(pos, 1); }
+
+    int policy_bonus(const Position& pos, Move move) override {
+        int bonus = 0;
+        if (s.strategy.active)
+            bonus += waypoint_move_bonus(pos, move, s.strategy) * 2;
+        if (s.plan.active)
+            bonus += Krypton::plan_move_bonus(s.plan, pos, move) * 2;
+        const bool capture = move.flags() == FLAG_EN_PASSANT || pos.piece_on(move.to()) != NO_PIECE;
+        if (capture && !see_ge(pos, move, 0))
+            bonus -= 60;
+        bonus += std::clamp(s.history->butterfly[pos.side_to_move()][move.from()][move.to()] / 64, -60, 60);
+        return bonus;
+    }
+
+    bool leaf_stopped() override { return s.shared->stop.load(std::memory_order_relaxed); }
+    int mate_bound() const override { return VALUE_MATE - MAX_PLY; }
+
+private:
+    Search& s;
+    Stack* base;
+};
+
+void Search::run_hybrid(Position& pos, const SearchLimits& limits) {
+    using namespace Krypton;
+    auto stack = std::make_unique<Stack[]>(MAX_PLY + 4);
+    Stack* rootStack = stack.get() + 2;
+    reset_frame(rootStack);
+    entropyBudget = 0;   // leaf searches are short; extensions belong to the tree
+    seldepth = 0;
+
+    PNMCTSParams params;
+    params.treePly = Cfg.treePly;
+    params.leafDepth = Cfg.leafDepth + route.leafBonus;
+    params.tacticalDepth = Cfg.tacticalDepth;
+    params.pnWeight = Cfg.pnWeight;
+    params.cpuct = Cfg.cpuct;
+    params.pnThreshold = Cfg.pnThreshold;
+    params.maxNodes = std::size_t(Cfg.treeNodesK) * 1024;
+    if (!tree)
+        tree = std::make_unique<PNMCTS>();
+    tree->reset(params);
+
+    HybridOracle oracle(*this, rootStack);
+    // "go depth N" in hybrid mode: N^2 * 8 playouts.
+    const uint64_t playoutLimit = limits.depth > 0 ? uint64_t(limits.depth) * uint64_t(limits.depth) * 8 : 0;
+    const bool timed = shared->useTimeLimit.load(std::memory_order_relaxed);
+    uint64_t nextReport = 32;
+    int lastReportMs = 0;
+
+    auto report = [&]() {
+        if (silent)
+            return;
+        const uint64_t nodes = shared->nodes.load(std::memory_order_relaxed);
+        const int elapsed = std::max(1, elapsed_ms());
+        std::ostringstream line;
+        line << "info depth " << std::max(1, tree->max_depth())
+             << " seldepth " << std::max(seldepth, tree->max_depth())
+             << " score " << krypton_score(tree->best_score_cp())
+             << " nodes " << nodes << " nps " << nodes * 1000 / uint64_t(elapsed)
+             << " time " << elapsed << " pv";
+        for (Move m : tree->principal_variation(params.treePly))
+            line << ' ' << move_to_uci(m);
+        std::lock_guard<std::mutex> lock(UCIOutputMutex);
+        std::cout << line.str() << '\n'
+                  << "info string krypton pnmcts playouts " << tree->playouts()
+                  << " tree " << tree->size()
+                  << " root-pn " << tree->root_pn()
+                  << " root-dn " << tree->root_dn() << std::endl;
+        lastReportMs = elapsed;
+    };
+
+    while (!shared->stop.load(std::memory_order_relaxed)) {
+        if (playoutLimit && tree->playouts() >= playoutLimit)
+            break;
+        if (timed && !shared->pondering.load(std::memory_order_relaxed)
+            && elapsed_ms() >= shared->softLimitMs.load(std::memory_order_relaxed))
+            break;
+        if (!tree->playout(pos, oracle))
+            break;
+        if (tree->playouts() >= nextReport || elapsed_ms() - lastReportMs >= 1000) {
+            report();
+            nextReport *= 2;
+        }
+    }
+
+    if (tree->playouts() == 0)
+        return;
+    report();
+    kryptonChoice = tree->best_move();
+    lastScore = tree->best_score_cp();
+    haveLastScore = true;
+    stableDepth = std::max(1, tree->max_depth());
+    const std::vector<Move> pv = tree->principal_variation(2);
+    if (pv.size() >= 2) {
+        predictedMove = pv[0];
+        predictedReply = pv[1];
+    }
+    hybrid_safety(pos, params.leafDepth, rootStack);
+}
+
+// OCDS over the PN-MCTS root: the most visited move is preferred, but it is
+// replaced when its certified lower bound falls more than delta below the
+// best bound among the well-explored alternatives.
+void Search::hybrid_safety(Position& pos, int leafDepth, Stack* rootStack) {
+    using namespace Krypton;
+    if (Strategy.ocdsDelta <= 0 || !tree || pos.in_check()
+        || shared->stop.load(std::memory_order_relaxed) || tree->root_proven_win())
+        return;
+
+    const std::vector<RootChildStats> children = tree->root_children();
+    if (children.size() < 2 || std::abs(children[0].scoreCp) >= VALUE_MATE - MAX_PLY)
+        return;
+
+    // The tree's own choice goes first; children proven lost (pn == 0 from the
+    // opponent's side) are never candidates.
+    auto chosen = std::find_if(children.begin(), children.end(),
+        [&](const RootChildStats& c) { return c.move == kryptonChoice; });
+    if (chosen == children.end() || chosen->pn == 0)
+        return;
+    const uint32_t minVisits = std::max<uint32_t>(2, chosen->visits / 20);
+    std::vector<RootChildStats> pool;
+    for (const RootChildStats& c : children)
+        if (c.move != chosen->move && c.pn != 0 && c.visits >= minVisits)
+            pool.push_back(c);
+    std::stable_sort(pool.begin(), pool.end(), [](const RootChildStats& a, const RootChildStats& b) {
+        return a.scoreCp > b.scoreCp;
+    });
+    pool.insert(pool.begin(), *chosen);
+
+    int maxScore = -VALUE_INFINITE;
+    for (const RootChildStats& c : pool)
+        maxScore = std::max(maxScore, c.scoreCp);
+    const int threshold = maxScore - Strategy.ocdsDelta;
+    const int effectiveDepth = leafDepth + std::min(tree->max_depth(), Cfg.treePly);
+    if (effectiveDepth < Strategy.ocdsMinDepth)
+        return;
+    const int verifyDepth = std::max(2, effectiveDepth * Strategy.ocdsVerifyPct / 100);
+    const std::size_t limit = std::size_t(std::clamp(Strategy.ocdsMaxMoves, 1, 12));
+
+    OCDS::Candidate candidates[12];
+    std::size_t count = 0;
+    Stack* child = rootStack + 1;
+    for (const RootChildStats& c : pool) {
+        if (count >= limit)
+            break;
+        if (count > 0 && c.scoreCp < threshold)
+            continue;
+        reset_frame(child);
+        child->currentMove = c.move;
+        child->movedPiece = pos.piece_on(c.move.from());
+        pos.make_move(c.move);
+        const int value = -negamax(pos, verifyDepth, -VALUE_INFINITE, VALUE_INFINITE, 1, false, child);
+        pos.unmake_move(c.move);
+        if (shared->stop.load(std::memory_order_relaxed))
+            return;
+        OCDS::Candidate& cand = candidates[count++];
+        cand.move = c.move;
+        cand.score = c.scoreCp;
+        cand.verify = value;
+        cand.swing = std::abs(c.scoreCp - c.shallowCp);
+    }
+    if (count < 2)
+        return;
+
+    const OCDS::Decision decision = OCDS::select(candidates, count, Strategy.ocdsDelta,
+                                                 Cfg.safetyVolatility);
+    if (decision.index >= 0)
+        kryptonChoice = candidates[decision.index].move;
+
+    if (!silent) {
+        std::lock_guard<std::mutex> lock(UCIOutputMutex);
+        std::cout << "info string krypton ocds verify " << verifyDepth
+                  << " candidates " << count
+                  << " certified " << decision.certified
+                  << " best-bound " << decision.bestBound
+                  << " choice " << move_to_uci(kryptonChoice) << std::endl;
+    }
 }
