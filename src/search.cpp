@@ -1576,8 +1576,10 @@ void Search::hybrid_safety(Position& pos, int leafDepth, Stack* rootStack) {
     for (const RootChildStats& c : pool)
         maxScore = std::max(maxScore, c.scoreCp);
     const int threshold = maxScore - Strategy.ocdsDelta;
-    const int verifyDepth = std::max(2, (leafDepth + std::min(tree->max_depth(), Cfg.treePly))
-                                            * Strategy.ocdsVerifyPct / 100);
+    const int effectiveDepth = leafDepth + std::min(tree->max_depth(), Cfg.treePly);
+    if (effectiveDepth < Strategy.ocdsMinDepth)
+        return;
+    const int verifyDepth = std::max(2, effectiveDepth * Strategy.ocdsVerifyPct / 100);
     const std::size_t limit = std::size_t(std::clamp(Strategy.ocdsMaxMoves, 1, 12));
 
     OCDS::Candidate candidates[12];
