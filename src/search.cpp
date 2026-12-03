@@ -1556,15 +1556,21 @@ void Search::hybrid_safety(Position& pos, int leafDepth, Stack* rootStack) {
     if (children.size() < 2 || std::abs(children[0].scoreCp) >= VALUE_MATE - MAX_PLY)
         return;
 
-    const uint32_t minVisits = std::max<uint32_t>(2, children[0].visits / 20);
+    // The tree's own choice goes first; children proven lost (pn == 0 from the
+    // opponent's side) are never candidates.
+    auto chosen = std::find_if(children.begin(), children.end(),
+        [&](const RootChildStats& c) { return c.move == kryptonChoice; });
+    if (chosen == children.end() || chosen->pn == 0)
+        return;
+    const uint32_t minVisits = std::max<uint32_t>(2, chosen->visits / 20);
     std::vector<RootChildStats> pool;
-    for (std::size_t i = 1; i < children.size(); ++i)
-        if (children[i].visits >= minVisits)
-            pool.push_back(children[i]);
+    for (const RootChildStats& c : children)
+        if (c.move != chosen->move && c.pn != 0 && c.visits >= minVisits)
+            pool.push_back(c);
     std::stable_sort(pool.begin(), pool.end(), [](const RootChildStats& a, const RootChildStats& b) {
         return a.scoreCp > b.scoreCp;
     });
-    pool.insert(pool.begin(), children[0]);
+    pool.insert(pool.begin(), *chosen);
 
     int maxScore = -VALUE_INFINITE;
     for (const RootChildStats& c : pool)
