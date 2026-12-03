@@ -4,6 +4,11 @@
 #include "strategy.h"
 #include "tbprobe.h"
 #include "tt.h"
+#include "krypton/config.h"
+#include "krypton/planner.h"
+#include "krypton/pn_mcts.h"
+#include "krypton/profiler.h"
+#include "krypton/router.h"
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -118,6 +123,22 @@ private:
     int entropyUsed = 0;   // licznik rozszerzeń entropijnych w wyszukiwaniu
     Move ocdsChoice = MOVE_NONE;
     int ocdsDepth = 0;
+
+    // --- Krypton 1.0 ----------------------------------------------------------
+    class HybridOracle;                  // PN-MCTS leaf oracle (alpha-beta/qsearch)
+    Krypton::Profiler profiler;          // 3. game-state / opponent profiler
+    Krypton::ComputeRouter router;       // 4. entropy-driven compute router
+    Krypton::RouteDecision route;
+    Krypton::Plan plan;                  // 5. waypoint planner (PBRS)
+    std::unique_ptr<Krypton::PNMCTS> tree;  // 2. PN-MCTS upper tree
+    Move kryptonChoice = MOVE_NONE;
+    Move predictedMove = MOVE_NONE;      // PV[0] / PV[1] of the last search,
+    Move predictedReply = MOVE_NONE;     // used to profile opponent determinism
+    int extensionPct = 100;              // entropy extension budget scale
+
+    int evaluate_at(const Position& pos, int ply);
+    void run_hybrid(Position& pos, const SearchLimits& limits);
+    void hybrid_safety(Position& pos, int leafDepth, Stack* rootStack);
 
     void run_iterative(Position& pos, int maxDepth);
     void publish(Move move, int depth);

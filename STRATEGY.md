@@ -203,3 +203,37 @@ hybrid profile), and they cost about 2.4 % of the evaluation time.
 None of this closes the gap to Stockfish 19: at equal time the engine lost
 20-0. Beating a top engine needs a stronger search and a network trained for
 this engine, not tuning of a Stockfish network bolted onto a simpler search.
+
+## Basylisk Krypton 1.0
+
+Krypton adds five modular subsystems under `src/krypton/`. Every subsystem is
+off (or neutral) by default, so the default engine plays exactly as before;
+each is enabled and tuned through UCI options. Legacy option names (`Style`,
+`OCDSDelta`, ...) are still accepted as aliases.
+
+| # | Subsystem | Files | Main UCI options |
+|---|-----------|-------|------------------|
+| 1 | OCDS safety filter: `LB = min(deep, verify) - swing * volatility`; never play a move whose LB is more than `delta` below the best LB | `ocds.h/.cpp`, `Search::certify_and_select`, `Search::hybrid_safety` | `KryptonSafetyDelta`, `KryptonSafetyVolatility`, `KryptonSafetyMinDepth`, `KryptonSafetyVerify`, `KryptonSafetyMaxMoves` |
+| 2 | PN-MCTS + alpha-beta hybrid: PUCT tree with proof/disproof numbers over the top `KryptonTreePly` plies, NNUE policy priors, alpha-beta + qsearch leaves deepened on tactical / forced nodes | `pn_mcts.h/.cpp`, `Search::run_hybrid` | `KryptonSearchMode` (AlphaBeta/Hybrid), `KryptonTreePly`, `KryptonLeafDepth`, `KryptonTacticalDepth`, `KryptonPNWeight`, `KryptonCpuct`, `KryptonPNThreshold`, `KryptonTreeNodes` |
+| 3 | Game-state / opponent profiler: closed chains, open files, king danger, eval trend, opponent predictability (PV reply hit rate) or `UCI_Opponent`; modulates the style weights used by `Eval::evaluate()` | `profiler.h/.cpp` | `KryptonProfiler`, `KryptonProfilerStrength`, `KryptonStyle`, `KryptonStyleMode`, `UCI_Opponent` |
+| 4 | Entropy compute router: complexity from entropy, width, prior gap and reply spread; instant / normal / deep routes with a time bank (deep moves withdraw `KryptonComplexSpend`% = 90% of the bank) | `router.h/.cpp`, `Search::go` | `KryptonEntropyMode` (Off/Time/Full), `KryptonEntropy`, `KryptonInstantPct`, `KryptonInstantComplexity`, `KryptonInstantGap`, `KryptonDeepComplexity`, `KryptonComplexSpend` |
+| 5 | Waypoint planner with potential-based shaping: goals (outpost, restrict, space, siege), `F = γΦ(s') − Φ(s)` telescoped to `γ^ply Φ(leaf) − Φ(root)` inside `evaluate()`, γ halves at the 10–20 ply horizon | `planner.h/.cpp`, `EvalContext::plan` | `KryptonPlan`, `KryptonPlanHorizon`, `KryptonWaypoints` |
+
+`strategy` (UCI command) prints the profiler, plan and route analysis for the
+current position. In hybrid mode helper threads (`Threads` > 1) keep running
+alpha-beta and fill the shared TT that the PN-MCTS leaf searches reuse;
+`go depth N` runs `8 * N^2` playouts.
+
+Example anti-engine configuration:
+
+```
+setoption name KryptonSearchMode value Hybrid
+setoption name KryptonSafetyDelta value 30
+setoption name KryptonEntropyMode value Full
+setoption name KryptonProfiler value true
+setoption name KryptonPlan value 40
+setoption name UCI_Opponent value none 3500 computer Stockfish
+```
+
+None of these modes has been Elo-tested yet; measure each against the
+default configuration before using it in matches.

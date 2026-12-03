@@ -2,6 +2,7 @@
 
 #include "nnue.h"
 #include "strategy.h"
+#include "krypton/planner.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -110,6 +111,8 @@ namespace Eval {
                 extra += style_term(features, *ctx->style) * ctx->styleScale / 100;
             if (ctx->strategy && ctx->waypointScale > 0 && ctx->strategy->count > 0)
                 extra += waypoint_eval(*ctx->strategy, features) * ctx->waypointScale / 100;
+            if (ctx->plan)
+                extra += Krypton::shaping(*ctx->plan, pos, features, ctx->ply);
             extra = std::clamp(extra, -HYBRID_TOTAL_CAP, HYBRID_TOTAL_CAP);
         }
 

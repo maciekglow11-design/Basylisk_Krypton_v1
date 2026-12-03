@@ -60,6 +60,12 @@ add_executable(Basylisk
     src/book.cpp
     src/params.cpp
     src/perft.cpp
+    src/krypton/config.cpp
+    src/krypton/ocds.cpp
+    src/krypton/pn_mcts.cpp
+    src/krypton/profiler.cpp
+    src/krypton/router.cpp
+    src/krypton/planner.cpp
 )
 
 # Fathom (Syzygy probing) is plain C; compile it into the engine target.

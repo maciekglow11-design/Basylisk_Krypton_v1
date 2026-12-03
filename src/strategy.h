@@ -158,6 +158,8 @@ struct EntropyInfo {
 
 EntropyInfo measure_entropy(const Position& pos);
 
+namespace Krypton { struct Plan; }
+
 // ---------------------------------------------------------------------------
 // Evaluation context handed to Eval::evaluate() by the search.
 // ---------------------------------------------------------------------------
@@ -166,8 +168,11 @@ struct EvalContext {
     const StyleWeights* style = nullptr;
     int styleScale = 0;      // 0..100, 0 disables the style layer entirely
     int waypointScale = 0;   // 0..100, 0 disables the waypoint layer
+    const Krypton::Plan* plan = nullptr;  // Krypton planner (potential-based shaping)
+    int ply = 0;             // distance from the search root (shaping discount)
 
     bool active() const {
-        return (style && styleScale > 0) || (strategy && waypointScale > 0 && strategy->count > 0);
+        return (style && styleScale > 0) || (strategy && waypointScale > 0 && strategy->count > 0)
+            || plan != nullptr;
     }
 };
