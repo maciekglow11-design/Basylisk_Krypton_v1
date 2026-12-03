@@ -91,6 +91,7 @@ int ComputeRouter::allocate(const RouteDecision& d, const Config& cfg, int nomin
         return nominalMs;
 
     int soft = nominalMs;
+    int deepBase = nominalMs;
     switch (d.route) {
     case ROUTE_INSTANT:
         soft = std::max(1, nominalMs * cfg.instantPct / 100);
@@ -100,13 +101,14 @@ int ComputeRouter::allocate(const RouteDecision& d, const Config& cfg, int nomin
         break;
     case ROUTE_DEEP:
         withdrawnMs = bankMs * cfg.complexSpend / 100;
-        soft = nominalMs * (100 + entropyStrength / 4) / 100 + withdrawnMs;
+        deepBase = nominalMs * (100 + entropyStrength / 4) / 100;
+        soft = deepBase + withdrawnMs;
         break;
     }
 
     soft = std::clamp(soft, 1, std::max(1, maxMs));
     if (d.route == ROUTE_DEEP) {
-        withdrawnMs = std::clamp(soft - nominalMs, 0, withdrawnMs);
+        withdrawnMs = std::clamp(soft - deepBase, 0, withdrawnMs);
         bankMs -= withdrawnMs;
     }
     return soft;
